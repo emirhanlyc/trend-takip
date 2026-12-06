@@ -1,0 +1,8 @@
+# Python'un ürettiği dosyalar
+__pycache__/
+*.py[oc]
+
+# Gizli bilgiler: ileride API anahtarı eklenirse buraya yazılır, ASLA commit edilmez
+.env
+*.key
+secrets.*
