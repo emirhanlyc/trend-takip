@@ -15,6 +15,8 @@ from collections import Counter
 from pathlib import Path
 from tkinter import ttk
 
+import gundem
+
 BASLIK = {"User-Agent": "trend-takip/0.1"}
 OLLAMA = "http://localhost:11434/api/chat"
 YZ_MODEL = "qwen3:4b-instruct"   # RAG projesindeki yerel model
@@ -92,11 +94,13 @@ def sik_kelimeler(basliklar, adet=30):
     return sayac.most_common(adet)
 
 
-def yz_yorumla(sonuclar, kelimeler):
-    """En popüler başlıkları ve sık kelimeleri yerel modele verir, Türkçe yorum döndürür."""
-    ozet = ""
-    for ad, satirlar in sonuclar.items():
-        ozet += f"\n## {ad}\n" + "\n".join(f"- {s[0][:150]}" for s in satirlar[:10])
+def yz_yorumla(hikayeler, sonuclar, kelimeler):
+    """Gündemi, geliştirici trendlerini ve sık kelimeleri yerel modele verir, Türkçe yorum döndürür."""
+    ozet = "## Gündem (köşeli parantez = bu haberi kaç farklı site yazdı)\n"
+    ozet += "\n".join(f"- [{len(h['siteler'])} site] {h['baslik'][:150]}" for h in hikayeler[:15])
+    for ad in ("GitHub (bu hafta)", "Hugging Face", "arXiv YZ"):
+        satirlar = sonuclar.get(ad, [])
+        ozet += f"\n\n## {ad}\n" + "\n".join(f"- {s[0][:150]}" for s in satirlar[:6])
     ozet += "\n\n## En sık kelimeler\n" + ", ".join(f"{k} ({n})" for k, n in kelimeler[:20])
 
     prompt = f"""Sen bir teknoloji trend analistisin. Aşağıda bugün Hacker News, GitHub,
@@ -105,9 +109,10 @@ arXiv ve Hugging Face'te öne çıkan başlıklar var.
 {ozet}
 
 Türkçe ve kısa yaz:
-1. Bugünün 3 ana trendi (her biri 1-2 cümle, hangi başlıklara dayandığını söyle).
-2. Bir bilgisayar mühendisliği öğrencisi için en ilginç 1 şey ve neden.
-3. Yapay zeka + gömülü sistemler / robotik ile ilgili bir şey varsa belirt, yoksa "yok" de.
+1. Bugünün 3 ana haberi: en çok sitenin yazdığı hikâyelere öncelik ver (her biri 1-2 cümle).
+2. Geliştiriciler arasında öne çıkan 2 şey (GitHub / Hugging Face / arXiv).
+3. Bir bilgisayar mühendisliği öğrencisi için en ilginç 1 şey ve neden.
+4. Yapay zeka + gömülü sistemler / robotik ile ilgili bir şey varsa belirt, yoksa "yok" de.
 Sadece listedeki başlıklara dayan, uydurma."""
 
     govde = json.dumps({"model": YZ_MODEL, "stream": False,
@@ -138,6 +143,19 @@ def puan_yazi(ad, puan):
     if isinstance(puan, int):
         return f"{SIMGE.get(ad, '')} {puan:,}".replace(",", ".").strip()
     return str(puan)
+
+
+def haber_yasi(haber):
+    return (datetime.datetime.now(datetime.timezone.utc) - haber["zaman"]).total_seconds() / 3600
+
+
+def yas_yazi(saat):
+    """5.3 → '5 sa önce', 30 → '1 gün önce'"""
+    if saat < 1:
+        return "az önce"
+    if saat < 24:
+        return f"{int(saat)} sa önce"
+    return f"{int(saat // 24)} gün önce"
 
 
 def stil_kur(pencere):
@@ -206,10 +224,11 @@ class Uygulama:
         # Sekmeler
         self.sekmeler = ttk.Notebook(pencere)
         self.sekmeler.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self.gundem_tablo = self.gundem_tablosu_ekle()
         self.tablolar = {}
         for ad, _, puan_adi in KAYNAKLAR:
             self.tablolar[ad] = self.tablo_ekle(ad, puan_adi)
-        self.kelime_tablo = self.tablo_ekle("🔥 Sık kelimeler", "Kaç kez", genis_puan=True,
+        self.kelime_tablo = self.tablo_ekle("🔤 Sık kelimeler", "Kaç kez", genis_puan=True,
                                            baslik_adi="KELİME")
 
         yz_cerceve = tk.Frame(self.sekmeler, bg=PANEL)
@@ -223,7 +242,7 @@ class Uygulama:
         self.yz_metin.tag_configure("kalin", font=(FONT, 11, "bold"), foreground="white")
         self.yz_metin.tag_configure("soluk", foreground=SOLUK, font=(FONT, 11, "italic"))
         self.yz_yaz("Veriler gelince sağ üstteki 'Yorumla' düğmesine bas.", soluk=True)
-        self.son_sonuclar, self.son_kelimeler = {}, []
+        self.son_sonuclar, self.son_kelimeler, self.son_hikayeler = {}, [], []
 
         self.yenile()
 
@@ -247,6 +266,44 @@ class Uygulama:
         tablo.bind("<Double-1>", lambda _: self.link_ac(tablo))
         return tablo
 
+    def gundem_tablosu_ekle(self):
+        """Ağaç tablo: her hikâye bir satır, altında onu yazan sitelerin haberleri."""
+        cerceve = tk.Frame(self.sekmeler, bg=PANEL)
+        self.sekmeler.add(cerceve, text="🔥 Gündem")
+        tablo = ttk.Treeview(cerceve, columns=("site", "yas", "puan"), show="tree headings")
+        tablo.heading("#0", text="HİKÂYE   ·   ▸ kaynakları aç   ·   çift tıkla → oku", anchor="w")
+        tablo.heading("site", text="SİTE")
+        tablo.heading("yas", text="YENİLİK")
+        tablo.heading("puan", text="PUAN")
+        tablo.column("#0", width=700, anchor="w")
+        for sutun, gen in (("site", 90), ("yas", 100), ("puan", 80)):
+            tablo.column(sutun, width=gen, stretch=False, anchor="center")
+        tablo.tag_configure("cift", background=SATIR2)
+        tablo.tag_configure("ust", font=(FONT, 10, "bold"))
+        tablo.tag_configure("alt", foreground=SOLUK, font=(FONT, 9))
+        kaydirma = ttk.Scrollbar(cerceve, command=tablo.yview)
+        tablo.configure(yscrollcommand=kaydirma.set)
+        kaydirma.pack(side="right", fill="y")
+        tablo.pack(fill="both", expand=True, padx=(8, 0), pady=8)
+        tablo.linkler = {}
+        tablo.bind("<Double-1>", lambda _: self.link_ac(tablo))
+        return tablo
+
+    def gundem_doldur(self, hikayeler):
+        tablo = self.gundem_tablo
+        tablo.delete(*tablo.get_children())
+        tablo.linkler = {}
+        for i, h in enumerate(hikayeler, start=1):
+            etiket = ("ust", "cift") if i % 2 == 0 else ("ust",)
+            ust = tablo.insert("", "end", text=f"{i}.  {h['baslik']}",
+                               values=(f"📰 {len(h['siteler'])}", yas_yazi(h["yas_saat"]), h["puan"]),
+                               tags=etiket)
+            tablo.linkler[ust] = h["link"]
+            for haber in h["haberler"]:
+                alt = tablo.insert(ust, "end", text=f"{haber['kaynak']}:  {haber['baslik']}",
+                                   values=("", yas_yazi(haber_yasi(haber)), ""), tags=("alt",))
+                tablo.linkler[alt] = haber["link"]
+
     def link_ac(self, tablo):
         secili = tablo.focus()
         if secili in tablo.linkler:
@@ -260,6 +317,13 @@ class Uygulama:
 
     def hepsini_indir(self):
         sonuclar, hatalar = {}, []
+        try:
+            hikayeler, gundem_hatalari, self.haber_sayisi = gundem.gundem_olustur()
+            hatalar += gundem_hatalari
+        except Exception as hata:
+            hikayeler, self.haber_sayisi = [], 0
+            hatalar.append(f"Gündem: {hata}")
+        self.son_hikayeler = hikayeler
         for ad, fonksiyon, _ in KAYNAKLAR:
             try:
                 sonuclar[ad] = fonksiyon()
@@ -270,7 +334,8 @@ class Uygulama:
         self.pencere.after(0, self.goster, sonuclar, hatalar)
 
     def goster(self, sonuclar, hatalar):
-        tum_basliklar = []
+        self.gundem_doldur(self.son_hikayeler)
+        tum_basliklar = [h["baslik"] for s in self.son_hikayeler for h in s["haberler"]]
         for ad, satirlar in sonuclar.items():
             self.doldur(self.tablolar[ad], [(b, puan_yazi(ad, p), l) for b, p, l in satirlar])
             tum_basliklar += [s[0] for s in satirlar]
@@ -283,8 +348,9 @@ class Uygulama:
         self.yz_dugme.config(state="normal")
 
         saat = datetime.datetime.now().strftime("%H:%M")
-        toplam = sum(len(s) for s in sonuclar.values())
-        metin = f"Son güncelleme {saat}  ·  {toplam} başlık, {len(sonuclar)} kaynak"
+        toplam = sum(len(s) for s in sonuclar.values()) + self.haber_sayisi
+        metin = (f"Son güncelleme {saat}  ·  {toplam} başlık  ·  "
+                 f"{len(self.son_hikayeler)} gündem hikâyesi")
         if hatalar:
             metin += "   ⚠ " + " | ".join(hatalar)
         self.durum.config(text=metin)
@@ -316,7 +382,8 @@ class Uygulama:
 
     def yorum_al(self):
         try:
-            metin, soluk = yz_yorumla(self.son_sonuclar, self.son_kelimeler), False
+            metin = yz_yorumla(self.son_hikayeler, self.son_sonuclar, self.son_kelimeler)
+            soluk = False
         except Exception as hata:
             metin, soluk = f"Model çalışmadı: {hata}\n\nOllama açık mı? Terminalde: ollama serve", True
         self.pencere.after(0, self.yorum_goster, metin, soluk)
